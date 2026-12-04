@@ -10,6 +10,7 @@ Method name: `rule_based`
 | File | Purpose |
 |---|---|
 | `src/methods/rule_based/validator.py` | The validator and its command line |
+| `src/methods/rule_based/analyze_results.py` | Scores the validator on every split and under ablated settings |
 | `tests/test_rule_based.py` | Unit tests |
 | `outputs/rule_based/predictions.jsonl` | Predictions written by the command line |
 
@@ -142,6 +143,112 @@ python -m src.methods.rule_based.validator --input data/dev.jsonl --output no_su
 | `PARTICIPATION_OPTIONALITY_CONFLICT` | A parent is required, but the foreign key can be null |
 | `IDENTIFYING_RELATIONSHIP_KEY_ERROR` | The relationship is identifying, but the foreign key is not in the child key |
 | `MISSING_REQUIRED_RELATIONSHIP` | A required or declared relationship has no foreign key behind it |
+
+## Results
+
+Reproduce every number in this section with:
+
+```bash
+python -m src.methods.rule_based.analyze_results
+```
+
+The script runs the validator on all three splits under 15 configurations
+and takes a few minutes.
+
+These are preliminary, method-level numbers for checking this validator.
+The script is not the shared evaluation code: the final metrics and the
+comparison between methods come from `src/evaluation/` and belong under
+`results/`, and may differ slightly from the numbers here.
+
+The rules were developed on the train and dev splits. The test split was
+scored in aggregate only.
+
+### Overall
+
+| Split | Cases | Valid/invalid correct | Exact error-type set | Type and location correct | False positives on valid | False negatives on invalid | Mean runtime |
+|---|---|---|---|---|---|---|---|
+| train | 980 | 979 (99.9%) | 979 (99.9%) | 893 (91.1%) | 0 | 1 | 0.14 ms |
+| dev | 210 | 210 (100%) | 210 (100%) | 192 (91.4%) | 0 | 0 | 0.14 ms |
+| test | 210 | 209 (99.5%) | 209 (99.5%) | 190 (90.5%) | 0 | 1 | 0.13 ms |
+| All | 1400 | 1398 (99.9%) | 1398 (99.9%) | 1275 (91.1%) | 0 | 2 | |
+
+- Valid/invalid correct: `predicted_valid` equals the ground-truth `valid`.
+- Exact error-type set: the set of predicted error types equals the ground-truth set.
+- Type and location correct: every error also matches on entity, attribute and relationship name.
+
+No case took longer than 3 ms.
+
+### Per error type
+
+All splits combined, 100 invalid cases per type, counted per case.
+
+| Error type | Detected | Extra | Missed | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| `FK_TARGET_NOT_KEY` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+| `FK_WRONG_ENTITY` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+| `COMPOSITE_FK_INCOMPLETE` | 98 | 0 | 2 | 1.000 | 0.980 | 0.990 |
+| `CARDINALITY_UNIQUENESS_CONFLICT` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+| `PARTICIPATION_OPTIONALITY_CONFLICT` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+| `IDENTIFYING_RELATIONSHIP_KEY_ERROR` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+| `MISSING_REQUIRED_RELATIONSHIP` | 100 | 0 | 0 | 1.000 | 1.000 | 1.000 |
+
+### Effect of the settings
+
+All splits combined. Each row changes one setting from its default.
+
+| Setting | Valid/invalid correct | Exact error-type set | False positives | False negatives |
+|---|---|---|---|---|
+| Default | 99.9% | 99.9% | 0 | 2 |
+| `suppress_cascades = false` | 99.9% | 90.4% | 0 | 2 |
+| `single_column_pk_implies_unique = true` | 96.8% | 96.8% | 0 | 45 |
+| `treat_unique_as_key = false` | 99.4% | 97.7% | 9 | 0 |
+| `use_requirements = false` | 97.6% | 95.8% | 25 | 9 |
+
+- Without cascade suppression the same defects are found, but 133 cases
+  get one extra error type that ground truth does not list.
+- With `single_column_pk_implies_unique = true`, 43 cardinality cases are
+  missed. In all of them the foreign key is the child's only primary-key
+  column, and the benchmark has removed its `unique` mark.
+- `name_tiebreak`, `report_unsupported_relationship` and
+  `synthesize_missing_relationship_name` change none of these numbers.
+
+### Effect of each rule
+
+All splits combined, one rule turned off with `--disable-rule`.
+
+| Rule turned off | Valid/invalid correct | Exact error-type set | False negatives |
+|---|---|---|---|
+| None | 99.9% | 99.9% | 2 |
+| `FK_TARGET_NOT_KEY` | 92.8% | 92.7% | 101 |
+| `FK_WRONG_ENTITY` | 99.9% | 92.7% | 2 |
+| `COMPOSITE_FK_INCOMPLETE` | 94.7% | 92.9% | 74 |
+| `CARDINALITY_UNIQUENESS_CONFLICT` | 92.8% | 92.7% | 101 |
+| `PARTICIPATION_OPTIONALITY_CONFLICT` | 92.7% | 92.7% | 102 |
+| `IDENTIFYING_RELATIONSHIP_KEY_ERROR` | 93.1% | 92.7% | 97 |
+| `MISSING_REQUIRED_RELATIONSHIP` | 92.7% | 92.7% | 102 |
+
+Each rule accounts for the 100 cases of its own type. Without the
+`FK_WRONG_ENTITY` rule those cases are still reported as invalid, under
+`MISSING_REQUIRED_RELATIONSHIP`.
+
+### The 2 missed cases
+
+Both are `COMPOSITE_FK_INCOMPLETE` cases predicted valid, one in train and
+one in test. In the train case the parent has a single-column primary key
+and the original foreign key referenced two attributes that are each unique
+on their own, so the remaining reference is structurally legal. The test
+case was not inspected.
+
+### The 123 location mismatches
+
+These cases have the correct error type, but the attribute or relationship
+name differs from ground truth.
+
+| Error type | Cases | Cause |
+|---|---|---|
+| `MISSING_REQUIRED_RELATIONSHIP` | 100 | Ground truth names the removed relationship (and, in 71 cases, the removed foreign-key attribute), which are not in the input |
+| `COMPOSITE_FK_INCOMPLETE` | 17 | Ground truth names the removed child attribute; the validator reports a different attribute |
+| `FK_WRONG_ENTITY` | 6 | The validator blames a different foreign-key column than ground truth |
 
 ## Use from Python
 
